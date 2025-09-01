@@ -1,0 +1,14 @@
+[gd_scene load_steps=4 format=3 uid="uid://54mlai48suqd"]
+
+[ext_resource type="Material" uid="uid://en1nntcfc8a1" path="res://white_material.tres" id="1_lp58v"]
+
+[sub_resource type="SphereMesh" id="SphereMesh_3mraj"]
+
+[sub_resource type="CylinderShape3D" id="CylinderShape3D_1y1q6"]
+
+[node name="Pieces" type="MeshInstance3D"]
+mesh = SubResource("SphereMesh_3mraj")
+surface_material_override/0 = ExtResource("1_lp58v")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="."]
+shape = SubResource("CylinderShape3D_1y1q6")
