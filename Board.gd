@@ -10,11 +10,17 @@ const MODEL_TARGET_FRACTION: float = 0.9
 const PAWN_TARGET_HEIGHT: float = 0.9
 const PIECE_TARGET_HEIGHT: float = 1.3
 
+# Materiali di base (immutabili)
 const MAT_WHITE: StandardMaterial3D = preload("res://white_material.tres")
 const MAT_BLACK: StandardMaterial3D = preload("res://black_material.tres")
 
-const COL_MOVE := Color(0.2, 0.8, 0.2)
+# Materiali runtime (mutabili) — li inizializziamo in _ready()
+var mat_white: StandardMaterial3D
+var mat_black: StandardMaterial3D
+
+const COL_MOVE    := Color(0.2, 0.8, 0.2)
 const COL_CAPTURE := Color(0.9, 0.2, 0.2)
+const COL_CHECK   := Color(1.0, 0.55, 0.0)
 
 const AI_DELAY: float = 0.5
 
@@ -24,13 +30,19 @@ const UNI_BLACK := {"pawn":"♟","rook":"♜","knight":"♞","bishop":"♝","que
 
 # valore pezzi per IA
 const PIECE_VALUE := {
-	"king": 1_000_000,  # così se può, lo prende SEMPRE
+	"king": 1_000_000,
 	"queen": 9,
 	"rook": 5,
 	"bishop": 3,
 	"knight": 3,
 	"pawn": 1
 }
+
+# promozione
+const PROMO_KINDS := ["queen","rook","bishop","knight"]
+
+# === UI SCACCO / HOME ===
+const RETURN_TO_MENU_SCENE := "res://MainMenu.tscn"
 
 # =========================
 # Stato
@@ -45,40 +57,82 @@ var selected_moves: Array[Vector2i] = []
 var selected_rc: Vector2i = Vector2i(-1, -1)
 
 # catture (cronologia simboli)
-var captured_white: Array[String] = []     # pezzi bianchi catturati (cioè presi dai neri)
-var captured_black: Array[String] = []     # pezzi neri catturati (cioè presi dai bianchi)
+var captured_white: Array[String] = []
+var captured_black: Array[String] = []
 
-# UI cronologia
-var label_white: Label                     # top-left
-var label_black: Label                     # top-right
+# UI catture
+var label_white: Label
+var label_black: Label
+
+# UI scacco
+var check_layer: CanvasLayer
+var check_label: Label
+var last_check_rc: Vector2i = Vector2i(-1, -1)
+
+# UI promozione
+var promotion_layer: CanvasLayer
+var promotion_panel: PanelContainer
+var promotion_box: HBoxContainer
+var promotion_waiting: bool = false
+var pending_promo_piece: Node3D = null
+var pending_promo_rc: Vector2i = Vector2i(-1,-1)
+var pending_promo_color: String = ""
 
 # modalità
 var ai_white: bool = false
 var ai_black: bool = false
 var game_over: bool = false
-var human_color: String = "white"          # usato in CPU vs HUMAN
+var human_color: String = "white"
 
 # struttura per IA
 class Move:
 	var from: Vector2i
 	var to: Vector2i
-	var capture_kind: String = ""           # "" se mossa non di cattura
+	var capture_kind: String = ""
 	var capture_value: int = 0
 
 # =========================
 # Ready
 # =========================
 func _ready() -> void:
+	# --- Materiali runtime (si possono modificare) ---
+	mat_white = MAT_WHITE.duplicate()
+	mat_white.albedo_color = Color(0.82, 0.82, 0.85)
+	mat_white.metallic = 0.0
+	mat_white.roughness = 0.9
+	mat_white.specular = 0.3
+
+	mat_black = MAT_BLACK.duplicate()
+	# (opzionale) leggera diffusione anche per i neri
+	mat_black.roughness = 0.7
+
+	# --- Luce/Ambient più morbidi, se presenti ---
+	if has_node("../DirectionalLight3D"):
+		var n := $"../DirectionalLight3D"
+		if n is DirectionalLight3D:
+			var dl := n as DirectionalLight3D
+			dl.light_energy = 0.8
+			dl.shadow_enabled = true
+			dl.light_indirect_energy = 0.6
+
+	if has_node("../WorldEnvironment"):
+		var we := $"../WorldEnvironment"
+		if we and we.environment:
+			we.environment.ambient_light_energy = 0.7
+			we.environment.tone_mapper = Environment.TONE_MAPPER_ACES
+			we.environment.adjustment_enabled = true
+			we.environment.adjustment_exposure = 0.9
+
+
 	_build_tiles()
 	_init_board_array()
 	_spawn_initial_position()
 	_build_capture_ui()
+	_build_promotion_ui()
 
-	# leggi parametri dal MainMenu generato via codice
+	# leggi parametri dal MainMenu
 	var mode: String = String(get_tree().get_meta("mode")) if get_tree().has_meta("mode") else ""
 	human_color = String(get_tree().get_meta("human_color")) if get_tree().has_meta("human_color") else "white"
-
-	
 
 	ai_white = false
 	ai_black = false
@@ -91,6 +145,21 @@ func _ready() -> void:
 		else:
 			ai_white = true
 
+	# Overlay SCACCO
+	check_layer = CanvasLayer.new()
+	add_child(check_layer)
+	check_label = Label.new()
+	check_label.visible = false
+	check_label.text = ""
+	check_label.add_theme_font_size_override("font_size", 28)
+	check_label.add_theme_color_override("font_color", Color(1, 0.6, 0.2))
+	check_label.anchor_left = 0.5
+	check_label.anchor_top = 0.0
+	check_label.offset_left = -120
+	check_label.offset_top = 10
+	check_layer.add_child(check_label)
+
+	_update_check_ui()
 	_maybe_schedule_ai()
 
 # =========================
@@ -107,7 +176,8 @@ func _build_tiles() -> void:
 
 			var mat := StandardMaterial3D.new()
 			var dark: bool = ((r + c) % 2) == 1
-			mat.albedo_color = Color(0.23, 0.23, 0.27) if dark else Color(0.86, 0.86, 0.88)
+			# chiare meno brillanti per ridurre glare
+			mat.albedo_color = Color(0.23, 0.23, 0.27) if dark else Color(0.75, 0.75, 0.78)
 			mat.roughness = 0.6
 			tile.material_override = mat
 
@@ -123,9 +193,8 @@ func _build_tiles() -> void:
 			add_child(tile)
 
 func _unhandled_input(event: InputEvent) -> void:
-	if game_over:
+	if game_over or promotion_waiting:
 		return
-	# se è turno IA, blocchiamo input utente
 	var who := _turn_color()
 	if (who == "white" and ai_white) or (who == "black" and ai_black):
 		return
@@ -152,12 +221,15 @@ func _ray_pick_rc() -> Vector2i:
 	return Vector2i(-1, -1)
 
 # =========================
-# Highlight UI (verde/rosso)
+# Highlight UI
 # =========================
 func _clear_highlights() -> void:
 	_highlight_cell(selected_rc, false)
 	for m in selected_moves:
 		_highlight_cell(m, false)
+	if last_check_rc.x >= 0:
+		_highlight_cell(last_check_rc, false, COL_CHECK)
+		last_check_rc = Vector2i(-1, -1)
 
 func _highlight_cell(rc: Vector2i, on: bool, col: Color = COL_MOVE) -> void:
 	if rc.x < 0:
@@ -195,7 +267,6 @@ func _on_click_rc(rc: Vector2i) -> void:
 				_highlight_cell(m, true, COL_CAPTURE if is_cap else COL_MOVE)
 		return
 
-	# cambio selezione
 	if p and (p.get_meta("color") as String) == turn_col:
 		_clear_highlights()
 		selected_piece = p
@@ -207,17 +278,20 @@ func _on_click_rc(rc: Vector2i) -> void:
 			_highlight_cell(m, true, COL_CAPTURE if is_cap2 else COL_MOVE)
 		return
 
-	# muovo se valido
 	if rc in selected_moves:
-		_move_piece(selected_piece, rc)
+		var moved_piece := selected_piece
+		_move_piece(moved_piece, rc)
 		white_to_move = !white_to_move
+		_update_check_ui()
+		_after_move_handle_promotion(moved_piece, rc, false)
 
 	_clear_highlights()
 	selected_piece = null
 	selected_moves.clear()
 	selected_rc = Vector2i(-1, -1)
 
-	_maybe_schedule_ai()
+	if !promotion_waiting:
+		_maybe_schedule_ai()
 
 # =========================
 # Board / pezzi
@@ -239,12 +313,22 @@ func _kind_title(kind: String) -> String:
 func _model_path(kind: String, color: String) -> String:
 	return "res://models/%s/%s_%s.glb" % [color, color.capitalize(), _kind_title(kind)]
 
+# applica materiale (ricorsivo) a tutti i MeshInstance3D nel modello
+func _apply_piece_material(root: Node, color: String) -> void:
+	var m := (mat_white if color == "white" else mat_black)
+	if root is MeshInstance3D:
+		(root as MeshInstance3D).material_override = m
+	for c in root.get_children():
+		_apply_piece_material(c, color)
+
 func _make_piece_model(kind: String, color: String) -> Node3D:
 	var path := _model_path(kind, color)
 	if ResourceLoader.exists(path):
 		var scene := load(path) as PackedScene
 		if scene:
-			return scene.instantiate() as Node3D
+			var inst := scene.instantiate() as Node3D
+			_apply_piece_material(inst, color)
+			return inst
 
 	# fallback
 	var fb := Node3D.new()
@@ -260,11 +344,11 @@ func _make_piece_model(kind: String, color: String) -> Node3D:
 		cap.height = 1.2
 		mi.mesh = cap
 		mi.position.y = 0.6
-	mi.material_override = (MAT_WHITE if color == "white" else MAT_BLACK)
+	mi.material_override = (mat_white if color == "white" else mat_black)
 	fb.add_child(mi)
 	return fb
 
-# ----- AABB combinato locale (niente global_transform) -----
+# ----- AABB combinato locale -----
 func _combined_aabb_local(root: Node3D) -> AABB:
 	var list: Array[AABB] = []
 	_collect_aabb(root, Transform3D.IDENTITY, list)
@@ -320,7 +404,6 @@ func _fit_model_to_tile(model_root: Node3D, kind: String) -> void:
 
 	model_root.scale = Vector3(s, s, s)
 
-	# ricalcolo per appoggiare a terra
 	aabb = _combined_aabb_local(model_root)
 	model_root.position.y -= aabb.position.y
 
@@ -366,6 +449,10 @@ func _move_piece(p: Node3D, to_rc: Vector2i) -> void:
 	p.set_meta("rc", to_rc)
 	p.position = _rc_to_world(to_rc)
 
+	if _only_kings_left() and !game_over:
+		_announce_draw()
+		return
+
 func _capture_piece(target: Node3D, color: String, kind: String, at: Vector2i) -> void:
 	var sym: String = String(UNI_WHITE[kind]) if color == "white" else String(UNI_BLACK[kind])
 	if color == "white":
@@ -379,33 +466,165 @@ func _capture_piece(target: Node3D, color: String, kind: String, at: Vector2i) -
 	tw.tween_callback(Callable(target, "queue_free"))
 
 	if kind == "king":
-		_announce_winner("black" if color == "white" else "white")
+		var winner := "black" if color == "white" else "white"
+		_announce_winner(winner)
 
 # =========================
-# Generazione mosse (base)
+# Promozione pedone
 # =========================
+func _build_promotion_ui() -> void:
+	promotion_layer = CanvasLayer.new()
+	add_child(promotion_layer)
+
+	promotion_panel = PanelContainer.new()
+	promotion_panel.visible = false
+	promotion_panel.anchor_left = 0.5
+	promotion_panel.anchor_top = 0.5
+	promotion_panel.offset_left = -180
+	promotion_panel.offset_top = -70
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.08,0.09,0.12,0.95)
+	sb.corner_radius_top_left = 10
+	sb.corner_radius_top_right = 10
+	sb.corner_radius_bottom_left = 10
+	sb.corner_radius_bottom_right = 10
+	promotion_panel.add_theme_stylebox_override("panel", sb)
+	promotion_layer.add_child(promotion_panel)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 10)
+	promotion_panel.add_child(vb)
+
+	var title := Label.new()
+	title.text = "Promuovi il pedone in:"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 20)
+	vb.add_child(title)
+
+	promotion_box = HBoxContainer.new()
+	promotion_box.add_theme_constant_override("separation", 8)
+	vb.add_child(promotion_box)
+
+	for k in PROMO_KINDS:
+		var b := Button.new()
+		b.text = k.capitalize()
+		b.custom_minimum_size = Vector2(120, 44)
+		b.pressed.connect(func(): _on_promotion_pick(k))
+		promotion_box.add_child(b)
+
+func _promote_pawn(pawn: Node3D, new_kind: String) -> void:
+	for c in pawn.get_children():
+		pawn.remove_child(c)
+		c.queue_free()
+	pawn.set_meta("kind", new_kind)
+	var model := _make_piece_model(new_kind, String(pawn.get_meta("color")))
+	pawn.add_child(model)
+	_fit_model_to_tile(model, new_kind)
+
+func _evaluate_promotion_score(kind: String, pawn: Node3D, at_rc: Vector2i) -> int:
+	var old_kind: String = String(pawn.get_meta("kind"))
+	var old_rc: Vector2i = pawn.get_meta("rc") as Vector2i
+
+	pawn.set_meta("kind", kind)
+	pawn.set_meta("rc", at_rc)
+	var moves: Array[Vector2i] = _legal_moves_for(pawn)
+
+	pawn.set_meta("kind", old_kind)
+	pawn.set_meta("rc", old_rc)
+
+	var mobility := moves.size()
+	var base := int(PIECE_VALUE.get(kind, 0))
+	return base * 10 + mobility
+
+func _choose_promotion_for_ai(pawn: Node3D, at_rc: Vector2i) -> String:
+	var best_kind := "queen"
+	var best_score := -999999
+	for k in PROMO_KINDS:
+		var s := _evaluate_promotion_score(k, pawn, at_rc)
+		if s > best_score:
+			best_score = s
+			best_kind = k
+	return best_kind
+
+func _after_move_handle_promotion(moved_piece: Node3D, to_rc: Vector2i, moved_by_ai: bool) -> void:
+	if moved_piece.get_meta("kind") != "pawn":
+		return
+	var color := String(moved_piece.get_meta("color"))
+	var last_row := 0 if color == "white" else 7
+	if to_rc.x != last_row:
+		return
+
+	if moved_by_ai:
+		var kind := _choose_promotion_for_ai(moved_piece, to_rc)
+		_promote_pawn(moved_piece, kind)
+	else:
+		promotion_waiting = true
+		pending_promo_piece = moved_piece
+		pending_promo_rc = to_rc
+		pending_promo_color = color
+		promotion_panel.visible = true
+
+func _on_promotion_pick(kind: String) -> void:
+	if pending_promo_piece != null:
+		_promote_pawn(pending_promo_piece, kind)
+	pending_promo_piece = null
+	pending_promo_rc = Vector2i(-1,-1)
+	pending_promo_color = ""
+	promotion_panel.visible = false
+	promotion_waiting = false
+	_update_check_ui()
+	_maybe_schedule_ai()
+
+# =========================
+# Generazione mosse
+# =========================
+func _move_keeps_king_safe(p: Node3D, to_rc: Vector2i) -> bool:
+	var color: String = p.get_meta("color")
+	var from: Vector2i = p.get_meta("rc")
+	var captured: Node3D = board[to_rc.x][to_rc.y]
+
+	board[from.x][from.y] = null
+	board[to_rc.x][to_rc.y] = p
+	p.set_meta("rc", to_rc)
+
+	var safe := !_is_in_check(color)
+
+	p.set_meta("rc", from)
+	board[from.x][from.y] = p
+	board[to_rc.x][to_rc.y] = captured
+
+	return safe
+
 func _legal_moves_for(p: Node3D) -> Array[Vector2i]:
 	var rc: Vector2i = p.get_meta("rc") as Vector2i
 	var color: String = p.get_meta("color")
 	var kind: String = p.get_meta("kind")
+
+	var base: Array[Vector2i] = []
 	match kind:
 		"knight":
-			return _knight_moves(rc, color)
+			base = _knight_moves(rc, color)
 		"rook":
-			return _slide_moves(rc, color, [Vector2i(1,0), Vector2i(-1,0), Vector2i(0,1), Vector2i(0,-1)])
+			base = _slide_moves(rc, color, [Vector2i(1,0), Vector2i(-1,0), Vector2i(0,1), Vector2i(0,-1)])
 		"bishop":
-			return _slide_moves(rc, color, [Vector2i(1,1), Vector2i(1,-1), Vector2i(-1,1), Vector2i(-1,-1)])
+			base = _slide_moves(rc, color, [Vector2i(1,1), Vector2i(1,-1), Vector2i(-1,1), Vector2i(-1,-1)])
 		"queen":
-			return _slide_moves(rc, color, [
+			base = _slide_moves(rc, color, [
 				Vector2i(1,0), Vector2i(-1,0), Vector2i(0,1), Vector2i(0,-1),
 				Vector2i(1,1), Vector2i(1,-1), Vector2i(-1,1), Vector2i(-1,-1)
 			])
 		"king":
-			return _king_moves(rc, color)
+			base = _king_moves(rc, color)
 		"pawn":
-			return _pawn_moves(rc, color)
+			base = _pawn_moves(rc, color)
 		_:
-			return []
+			base = []
+
+	var filtered: Array[Vector2i] = []
+	for m in base:
+		if _move_keeps_king_safe(p, m):
+			filtered.append(m)
+	return filtered
 
 func _inside(n: Vector2i) -> bool:
 	return n.x >= 0 and n.x < SIZE and n.y >= 0 and n.y < SIZE
@@ -457,12 +676,11 @@ func _pawn_moves(rc: Vector2i, color: String) -> Array[Vector2i]:
 	var dir: int = -1 if color == "white" else 1
 	var start_row: int = 6 if color == "white" else 1
 
-
 	var f1: Vector2i = rc + Vector2i(dir, 0)
 	if _inside(f1) and board[f1.x][f1.y] == null:
 		out.append(f1)
 		var f2: Vector2i = rc + Vector2i(dir * 2, 0)
-		if rc.x == start_row and board[f2.x][f2.y] == null:
+		if rc.x == start_row and _inside(f2) and board[f2.x][f2.y] == null:
 			out.append(f2)
 
 	for dc in [-1, 1]:
@@ -474,13 +692,145 @@ func _pawn_moves(rc: Vector2i, color: String) -> Array[Vector2i]:
 	return out
 
 # =========================
+# Rilevazione SCACCO / MOSSE GLOBALI
+# =========================
+func _king_pos(color: String) -> Vector2i:
+	for r in range(SIZE):
+		for c in range(SIZE):
+			var p: Node3D = board[r][c]
+			if p and p.get_meta("kind") == "king" and p.get_meta("color") == color:
+				return Vector2i(r, c)
+	return Vector2i(-1, -1)
+
+func _king_node(color: String) -> Node3D:
+	var rc := _king_pos(color)
+	if rc.x < 0:
+		return null
+	return board[rc.x][rc.y]
+
+func _try_add_square(list: Array[Vector2i], v: Vector2i) -> void:
+	if _inside(v) and !(v in list):
+		list.append(v)
+
+func _squares_attacked_by(color: String) -> Array[Vector2i]:
+	var out: Array[Vector2i] = []
+	var occ := {}
+	for r in range(SIZE):
+		for c in range(SIZE):
+			occ[Vector2i(r,c)] = board[r][c] != null
+
+	for r in range(SIZE):
+		for c in range(SIZE):
+			var p: Node3D = board[r][c]
+			if p == null or p.get_meta("color") != color:
+				continue
+			var kind := String(p.get_meta("kind"))
+			var rc := Vector2i(r,c)
+			match kind:
+				"knight":
+					for d in [
+						Vector2i(2,1),Vector2i(2,-1),Vector2i(-2,1),Vector2i(-2,-1),
+						Vector2i(1,2),Vector2i(1,-2),Vector2i(-1,2),Vector2i(-1,-2)
+					]:
+						_try_add_square(out, rc + d)
+				"bishop", "rook", "queen":
+					var dirs: Array[Vector2i] = []
+					if kind == "bishop":
+						dirs = [Vector2i(1,1),Vector2i(1,-1),Vector2i(-1,1),Vector2i(-1,-1)]
+					elif kind == "rook":
+						dirs = [Vector2i(1,0),Vector2i(-1,0),Vector2i(0,1),Vector2i(0,-1)]
+					else:
+						dirs = [
+							Vector2i(1,0),Vector2i(-1,0),Vector2i(0,1),Vector2i(0,-1),
+							Vector2i(1,1),Vector2i(1,-1),Vector2i(-1,1),Vector2i(-1,-1)
+						]
+					for d in dirs:
+						var n := rc + d
+						while _inside(n):
+							_try_add_square(out, n)
+							if occ.get(n, false):
+								break
+							n += d
+				"king":
+					for dr in range(-1,2):
+						for dc in range(-1,2):
+							if dr == 0 and dc == 0:
+								continue
+							_try_add_square(out, rc + Vector2i(dr,dc))
+				"pawn":
+					var dir := -1 if color == "white" else 1
+					_try_add_square(out, rc + Vector2i(dir, -1))
+					_try_add_square(out, rc + Vector2i(dir, 1))
+	return out
+
+func _is_in_check(color: String) -> bool:
+	var kpos := _king_pos(color)
+	if kpos.x < 0:
+		return false
+	var enemy := "white" if color == "black" else "black"
+	var atk := _squares_attacked_by(enemy)
+	return kpos in atk
+
+func _has_any_legal_move(color: String) -> bool:
+	for r in range(SIZE):
+		for c in range(SIZE):
+			var p: Node3D = board[r][c]
+			if p and p.get_meta("color") == color:
+				var ms: Array[Vector2i] = _legal_moves_for(p)
+				if !ms.is_empty():
+					return true
+	return false
+
+func _only_kings_left() -> bool:
+	var kings := 0
+	var others := 0
+	for r in range(SIZE):
+		for c in range(SIZE):
+			var p: Node3D = board[r][c]
+			if p == null: continue
+			if p.get_meta("kind") == "king":
+				kings += 1
+			else:
+				others += 1
+	return kings == 2 and others == 0
+
+func _update_check_ui() -> void:
+	if last_check_rc.x >= 0:
+		_highlight_cell(last_check_rc, false, COL_CHECK)
+		last_check_rc = Vector2i(-1, -1)
+
+	var col := _turn_color()
+
+	if _only_kings_left() and !game_over:
+		_announce_draw()
+		return
+
+	var in_check := _is_in_check(col)
+	var has_move := _has_any_legal_move(col)
+
+	if in_check:
+		check_label.text = col.capitalize() + " in SCACCO!"
+		check_label.visible = true
+		var krc := _king_pos(col)
+		if krc.x >= 0:
+			_highlight_cell(krc, true, COL_CHECK)
+			last_check_rc = krc
+
+		if !has_move and !game_over:
+			var winner := "black" if col == "white" else "white"
+			_announce_winner(winner)
+	else:
+		check_label.visible = false
+		if !has_move and !game_over:
+			_announce_draw()
+
+# =========================
 # Cronologia catture UI
 # =========================
 func _build_capture_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
 
-	# Root 2D che occupa tutta la larghezza in alto
 	var root := Control.new()
 	root.anchors_preset = Control.PRESET_TOP_WIDE
 	root.offset_left = 0
@@ -489,14 +839,12 @@ func _build_capture_ui() -> void:
 	root.offset_bottom = 0
 	layer.add_child(root)
 
-	# (Opzionale) Barra di sfondo per leggere meglio il testo
 	var bg := PanelContainer.new()
 	bg.anchors_preset = Control.PRESET_TOP_WIDE
 	bg.offset_left = 6
 	bg.offset_right = -6
 	bg.offset_top = 6
 	bg.offset_bottom = 0
-	# colore/blend leggeri
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0, 0, 0, 0.25)
 	style.corner_radius_top_left = 8
@@ -506,7 +854,6 @@ func _build_capture_ui() -> void:
 	bg.add_theme_stylebox_override("panel", style)
 	root.add_child(bg)
 
-	# Contenitore orizzontale con padding
 	var pad := MarginContainer.new()
 	pad.add_theme_constant_override("margin_left", 10)
 	pad.add_theme_constant_override("margin_right", 10)
@@ -518,19 +865,16 @@ func _build_capture_ui() -> void:
 	row.add_theme_constant_override("separation", 8)
 	pad.add_child(row)
 
-	# Label a SINISTRA: pezzi bianchi catturati (catturati dai Neri)
 	label_white = Label.new()
 	label_white.text = ""
 	label_white.add_theme_font_size_override("font_size", 18)
 	label_white.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	row.add_child(label_white)
 
-	# Spacer elastico: spinge la label nera a destra
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row.add_child(spacer)
 
-	# Label a DESTRA: pezzi neri catturati (catturati dai Bianchi)
 	label_black = Label.new()
 	label_black.text = ""
 	label_black.add_theme_font_size_override("font_size", 18)
@@ -540,16 +884,15 @@ func _build_capture_ui() -> void:
 
 	_refresh_capture_labels()
 
-
 func _refresh_capture_labels() -> void:
 	label_white.text = "Catturati dai Neri: " + "".join(captured_white)
 	label_black.text = "".join(captured_black) + " :Catturati dai Bianchi"
 
 # =========================
-# IA: prima la miglior cattura, altrimenti random
+# IA (semplice)
 # =========================
 func _maybe_schedule_ai() -> void:
-	if game_over:
+	if game_over or promotion_waiting:
 		return
 	var who: String = _turn_color()
 	if (who == "white" and ai_white) or (who == "black" and ai_black):
@@ -563,13 +906,14 @@ func _do_ai_move() -> void:
 	var col: String = _turn_color()
 	var all: Array = _all_moves_for_color(col)
 
-
 	if all.is_empty():
-		# nessuna mossa → vittoria avversario
-		_announce_winner("black" if col == "white" else "white")
+		if _is_in_check(col):
+			var winner := "black" if col == "white" else "white"
+			_announce_winner(winner)
+		else:
+			_announce_draw()
 		return
 
-	# scegli cattura migliore se presente
 	var best_idx: int = -1
 	var best_val: int = -999999
 	for i in range(all.size()):
@@ -590,6 +934,8 @@ func _do_ai_move() -> void:
 
 	_move_piece(p, chosen.to)
 	white_to_move = !white_to_move
+	_after_move_handle_promotion(p, chosen.to, true)
+	_update_check_ui()
 	_maybe_schedule_ai()
 
 func _all_moves_for_color(col: String) -> Array:
@@ -612,7 +958,7 @@ func _all_moves_for_color(col: String) -> Array:
 	return out
 
 # =========================
-# Utils
+# Utils / Fine partita
 # =========================
 func _turn_color() -> String:
 	return "white" if white_to_move else "black"
@@ -622,20 +968,68 @@ func _announce_winner(color: String) -> void:
 		return
 	game_over = true
 
-	# popup di fine
 	var layer := CanvasLayer.new()
 	add_child(layer)
 
+	var root := VBoxContainer.new()
+	root.anchor_left = 0.5
+	root.anchor_top = 0.5
+	root.offset_left = -160
+	root.offset_top = -70
+	root.add_theme_constant_override("separation", 12)
+	layer.add_child(root)
+
 	var lab := Label.new()
 	lab.text = "%s wins!" % color.capitalize()
+	lab.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lab.add_theme_font_size_override("font_size", 36)
 	lab.add_theme_color_override("font_color", Color(1, 0.85, 0.2))
-	# centratura
-	lab.anchor_left = 0.5
-	lab.anchor_top = 0.5
-	lab.offset_left = -110
-	lab.offset_top = -22
-	layer.add_child(lab)
+	root.add_child(lab)
+
+	var btn := Button.new()
+	btn.text = "Home"
+	btn.custom_minimum_size = Vector2(220, 48)
+	root.add_child(btn)
 
 	var tw := create_tween()
-	tw.tween_property(lab, "scale", Vector2(1.4, 1.4), 0.9).set_trans(Tween.TRANS_BOUNCE).set_ease(Tween.EASE_OUT)
+	tw.tween_property(lab, "scale", Vector2(1.3, 1.3), 0.6).set_trans(Tween.TRANS_BOUNCE).set_ease(Tween.EASE_OUT)
+
+	btn.pressed.connect(_on_home_pressed)
+
+func _announce_draw() -> void:
+	if game_over:
+		return
+	game_over = true
+
+	var layer := CanvasLayer.new()
+	add_child(layer)
+
+	var root := VBoxContainer.new()
+	root.anchor_left = 0.5
+	root.anchor_top = 0.5
+	root.offset_left = -140
+	root.offset_top = -70
+	root.add_theme_constant_override("separation", 12)
+	layer.add_child(root)
+
+	var lab := Label.new()
+	lab.text = "Draw!"
+	lab.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lab.add_theme_font_size_override("font_size", 36)
+	lab.add_theme_color_override("font_color", Color(0.9, 0.9, 1.0))
+	root.add_child(lab)
+
+	var btn := Button.new()
+	btn.text = "Home"
+	btn.custom_minimum_size = Vector2(220, 48)
+	root.add_child(btn)
+
+	var tw := create_tween()
+	tw.tween_property(lab, "scale", Vector2(1.2, 1.2), 0.5)
+
+	btn.pressed.connect(_on_home_pressed)
+
+func _on_home_pressed() -> void:
+	var err := get_tree().change_scene_to_file(RETURN_TO_MENU_SCENE)
+	if err != OK:
+		push_error("Failed to change scene to %s (error %d)" % [RETURN_TO_MENU_SCENE, err])
